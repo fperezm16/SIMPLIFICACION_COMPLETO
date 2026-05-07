@@ -12,8 +12,8 @@ import { AuthService } from './auth.service';
         <div class="brand">
           <img class="brand-logo" src="assets/dgac-header.png" alt="Dirección General de Aeronáutica Civil">
         </div>
-        <div class="header__right">
-          <nav class="nav" *ngIf="auth.user$ | async as user; else guestNav">
+        <div class="header__right" *ngIf="auth.user$ | async as user">
+          <nav class="nav">
             <a routerLink="/" routerLinkActive="active" [routerLinkActiveOptions]="{ exact: true }">Inicio</a>
             <a routerLink="/revision" routerLinkActive="active" *ngIf="user.role === 'revisor' || user.role === 'analista' || user.role === 'emisor' || user.role === 'aprobador' || user.role === 'admin' || user.role === 'supervisor'">Revisión</a>
             <a routerLink="/supervision" routerLinkActive="active" *ngIf="user.role === 'supervisor' || user.role === 'admin'">Dashboard</a>
@@ -45,18 +45,10 @@ import { AuthService } from './auth.service';
               </div>
             </div>
           </nav>
-          <div class="user" *ngIf="auth.user$ | async as user; else guest">
+          <div class="user">
             <span class="chip">{{ user.name || user.email }} <small class="role">({{ user.role || 'user' }})</small></span>
             <button (click)="logout()">Cerrar sesión</button>
           </div>
-          <ng-template #guest>
-            <a class="cta" routerLink="/auth">Ingresar</a>
-          </ng-template>
-          <ng-template #guestNav>
-            <nav class="nav">
-              <a routerLink="/auth" routerLinkActive="active">Acceso</a>
-            </nav>
-          </ng-template>
         </div>
       </header>
       <main class="shell__body">
@@ -174,15 +166,6 @@ import { AuthService } from './auth.service';
       border-radius: 999px;
       cursor: pointer;
       margin-left: 6px;
-    }
-    .cta {
-      padding: 8px 14px;
-      background: linear-gradient(90deg, #0b8fd9, #31a8e8);
-      color: #fff;
-      border-radius: 999px;
-      font-weight: 700;
-      text-decoration: none;
-      border: 1px solid #0b8fd9;
     }
     @media (max-width: 900px) {
       .shell__header { flex-direction: column; align-items: flex-start; }

@@ -1,114 +1,246 @@
 const neonetService = require("../services/neonetService");
 const { pool } = require("../src/db");
 
-// Genera número de traza ISO
-function generateSystemsTraceNo() {
-  const random = Math.floor(Math.random() * 999999) + 1;
-  return String(random).padStart(6, "0");
-}
-
-// Formatea monto a centavos
 function formatAmount(amount) {
   const numeric = Number(amount);
-  if (Number.isNaN(numeric)) throw new Error("Monto inválido");
+  if (Number.isNaN(numeric)) throw new Error("Monto invalido");
   return String(Math.round(numeric * 100));
 }
 
-// Detecta tipo de tarjeta
 function getCardType(cardNumber) {
   if (/^4/.test(cardNumber)) return "001";
   if (/^(5[1-5]|2[2-7])/.test(cardNumber)) return "002";
   return "";
 }
 
-// Hora local HHMMSS
-function getLocalTransactionTime() {
-  const now = new Date();
-  return now.toTimeString().slice(0, 8).replace(/:/g, "");
+function getCardBrandLabel(cardNumber) {
+  if (/^4/.test(cardNumber)) return "VISA";
+  if (/^(5[1-5]|2[2-7])/.test(cardNumber)) return "MASTERCARD";
+  return "TARJETA";
 }
 
-// Fecha local MMDD
-function getLocalTransactionDate() {
-  const now = new Date();
-  const month = String(now.getMonth() + 1).padStart(2, "0");
-  const day = String(now.getDate()).padStart(2, "0");
-  return `${month}${day}`;
+function maskCardNumber(cardNumber) {
+  const digits = String(cardNumber || "").replace(/\D/g, "");
+  if (digits.length < 4) return "XXXX-XXXX-XXXX-XXXX";
+  return `XXXX-XXXX-XXXX-${digits.slice(-4)}`;
 }
 
-// Valida respuesta aprobada
+function normalizeExpirationDate(value) {
+  const digits = String(value || "").replace(/\D/g, "");
+  if (!/^\d{4}$/.test(digits)) {
+    throw new Error("La fecha de expiracion debe tener 4 digitos.");
+  }
+
+  const month = digits.slice(0, 2);
+  const year = digits.slice(2, 4);
+  const monthNumber = Number(month);
+  if (!Number.isInteger(monthNumber) || monthNumber < 1 || monthNumber > 12) {
+    throw new Error("El mes de expiracion no es valido.");
+  }
+
+  // NeoPay requiere YYMM.
+  return `${year}${month}`;
+}
+
 function isApproved(code) {
   return code === "00" || code === "10";
 }
 
-// Crear pago
+function getPaymentStatus(code) {
+  if (code === "00" || code === "10") return "approved";
+  if (code === "91") return "timeout";
+  return "rejected";
+}
+
+async function reserveSystemsTraceNo() {
+  const result = await pool.query(
+    `INSERT INTO payment_trace_counter (id, last_value, updated_at)
+     VALUES (1, 1, NOW())
+     ON CONFLICT (id)
+     DO UPDATE SET
+       last_value = CASE
+         WHEN payment_trace_counter.last_value >= 999999 THEN 1
+         ELSE payment_trace_counter.last_value + 1
+       END,
+       updated_at = NOW()
+     RETURNING last_value`
+  );
+
+  return String(Number(result.rows[0]?.last_value || 1)).padStart(6, "0");
+}
+
+async function buildBasePayload() {
+  return {
+    MessageTypeId: "",
+    ProcessingCode: "",
+    SystemsTraceNo: await reserveSystemsTraceNo(),
+    TimeLocalTrans: "",
+    DateLocalTrans: "",
+    PosEntryMode: "012",
+    Nii: "003",
+    PosConditionCode: "00",
+    AdditionalData: "",
+    OrderInformation: "",
+    FormatId: "1",
+    Merchant: {
+      TerminalId: process.env.NEOPAY_TERMINAL_ID,
+      CardAcqId: process.env.NEOPAY_CARD_ACQ_ID
+    },
+    Card: {
+      Type: "",
+      PrimaryAcctNum: "",
+      DateExpiration: "",
+      Cvv2: "",
+      Track2Data: "",
+      CardTokenId: "",
+      UniqueCodeofBeneciary: ""
+    },
+    Amount: {
+      AmountTrans: "",
+      AmountDiscount: "",
+      RateDiscount: "",
+      AdditionalAmounts: "",
+      TaxDetail: []
+    },
+    PrivateUse60: { BatchNumber: "" },
+    PrivateUse63: {
+      LodgingFolioNumber14: "",
+      NationalCard25: "",
+      HostReferenceData31: "",
+      TaxAmount1: ""
+    },
+    TokenManagement: { Type: "", ActionMethod: "" },
+    Customer: {
+      CustomerTokenId: "",
+      FirstName: "",
+      LastName: "",
+      TaxId: "",
+      IdentificationType: "",
+      PersonalId: "",
+      Email: "",
+      PhoneNumber: ""
+    },
+    BillTo: {
+      FirstName: "",
+      LastName: "",
+      Company: "",
+      AddressOne: "",
+      AddressTwo: "",
+      Locality: "",
+      AdministrativeArea: "",
+      PostalCode: "",
+      Country: "",
+      Email: "",
+      PhoneNumber: ""
+    },
+    ShipTo: {
+      DefaultSt: "",
+      FirstName: "",
+      LastName: "",
+      Company: "",
+      AddressOne: "",
+      AddressTwo: "",
+      Locality: "",
+      AdministrativeArea: "",
+      PostalCode: "",
+      Country: "",
+      Email: "",
+      PhoneNumber: "",
+      ShippingAddressTokenId: ""
+    },
+    PaymentInstrument: { PaymentInstrumentTokenId: "" },
+    CustomerPaymentInstrument: {
+      CustomerPaymentInstrumentTokenId: "",
+      DefaultCpi: ""
+    },
+    PayerAuthentication: {
+      Step: "",
+      UrlCommerce: "",
+      ReferenceId: ""
+    }
+  };
+}
+
+async function executeAutomaticReverse(originalPayload, shopperIP) {
+  const reversePayload = {
+    ...originalPayload,
+    MessageTypeId: "0400",
+    ProcessingCode: "000000"
+  };
+
+  return neonetService.sendTransaction(reversePayload, shopperIP);
+}
+
+function buildVoucher(payment) {
+  const raw = payment?.raw_response && typeof payment.raw_response === "object"
+    ? payment.raw_response
+    : {};
+
+  const datePart = String(raw.DateLocalTrans || "").trim();
+  const timePart = String(raw.TimeLocalTrans || "").trim();
+  const remoteTimestamp = datePart || timePart
+    ? `${datePart || "N/D"} ${timePart || ""}`.trim()
+    : null;
+
+  return {
+    payment_method: "NeoNet",
+    transaction_date: remoteTimestamp || payment.created_at,
+    amount: payment.status === "cancelled" ? -Math.abs(Number(payment.amount || 0)) : payment.amount,
+    cardholder_name: payment.cardholder_name || "N/D",
+    card_brand: payment.card_brand || "N/D",
+    masked_card: payment.masked_card || "XXXX-XXXX-XXXX-XXXX",
+    reference_number: payment.reference_number,
+    authorization_code: payment.authorization_code,
+    affiliation: process.env.NEOPAY_CARD_ACQ_ID || null,
+    audit_number: payment.audit_number,
+    status: payment.status
+  };
+}
+
 exports.createPayment = async (req, res) => {
   try {
-    const { submission_id, amount, card_number, expiration_date, cvv } = req.body || {};
+    const {
+      submission_id,
+      amount,
+      cardholder_name,
+      card_number,
+      expiration_date,
+      cvv
+    } = req.body || {};
 
     if (!submission_id || !amount || !card_number || !expiration_date || !cvv) {
-      return res.status(400).json({ ok: false, message: "Faltan campos obligatorios" });
+      return res.status(400).json({
+        ok: false,
+        message: "Faltan campos obligatorios"
+      });
     }
 
-    const payload = {
-      MessageTypeId: "0200",
-      ProcessingCode: "000000",
-      SystemsTraceNo: generateSystemsTraceNo(),
-      TimeLocalTrans: getLocalTransactionTime(),
-      DateLocalTrans: getLocalTransactionDate(),
-      PosEntryMode: "012",
-      Nii: "003",
-      PosConditionCode: "00",
-      AdditionalData: "",
-      OrderInformation: "",
-      FormatId: "1",
-      Merchant: {
-        TerminalId: process.env.NEOPAY_TERMINAL_ID,
-        CardAcqId: process.env.NEOPAY_CARD_ACQ_ID
-      },
-      Card: {
-        Type: getCardType(card_number),
-        PrimaryAcctNum: card_number,
-        DateExpiration: expiration_date,
-        Cvv2: cvv,
-        Track2Data: "",
-        CardTokenId: "",
-        UniqueCodeofBeneciary: ""
-      },
-      Amount: {
-        AmountTrans: formatAmount(amount),
-        AmountDiscount: "",
-        RateDiscount: "",
-        AdditionalAmounts: "",
-        TaxDetail: []
-      },
-      PrivateUse60: { BatchNumber: "" },
-      PrivateUse63: {
-        LodgingFolioNumber14: "",
-        NationalCard25: "",
-        HostReferenceData31: "",
-        TaxAmount1: ""
+    const normalizedExpirationDate = normalizeExpirationDate(expiration_date);
+    const payload = await buildBasePayload();
+
+    payload.MessageTypeId = "0200";
+    payload.ProcessingCode = "000000";
+    payload.Card.Type = getCardType(card_number);
+    payload.Card.PrimaryAcctNum = card_number;
+    payload.Card.DateExpiration = normalizedExpirationDate;
+    payload.Card.Cvv2 = cvv;
+    payload.Amount.AmountTrans = formatAmount(amount);
+
+    const shopperIP = req.ip || req.headers["x-forwarded-for"] || "127.0.0.1";
+    const neoResponse = await neonetService.sendTransaction(payload, shopperIP);
+    const paymentStatus = getPaymentStatus(neoResponse.ResponseCode);
+
+    if (paymentStatus === "timeout") {
+      try {
+        neoResponse.reverse = await executeAutomaticReverse(payload, shopperIP);
+      } catch {
+        neoResponse.reverse_error = {
+          message: "No se pudo ejecutar la reversa automatica"
+        };
       }
-    };
-
-    const useMock = process.env.NEOPAY_USE_MOCK === "true";
-    let neoResponse;
-
-    if (useMock) {
-      neoResponse = {
-        ResponseCode: "00",
-        RetrievalRefNo: "123456789012",
-        AuthIdResponse: "ABC123",
-        SystemsTraceNo: payload.SystemsTraceNo,
-        AmountTrans: payload.Amount.AmountTrans
-      };
-    } else {
-      const shopperIP = req.ip || req.headers["x-forwarded-for"] || "127.0.0.1";
-      neoResponse = await neonetService.sendTransaction(payload, shopperIP);
     }
 
-    const approved = isApproved(neoResponse.ResponseCode);
-
-    const paymentResult = await pool.query(
+    const result = await pool.query(
       `INSERT INTO payments (
         submission_id,
         amount,
@@ -116,88 +248,89 @@ exports.createPayment = async (req, res) => {
         authorization_code,
         reference_number,
         audit_number,
+        masked_card,
         response_code,
+        cardholder_name,
+        card_brand,
         raw_response
       )
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
       RETURNING *`,
       [
         submission_id,
         Number(amount),
-        approved ? "approved" : "rejected",
+        paymentStatus,
         neoResponse.AuthIdResponse || null,
         neoResponse.RetrievalRefNo || null,
-        neoResponse.SystemsTraceNo || null,
+        neoResponse.SystemsTraceNo || payload.SystemsTraceNo,
+        maskCardNumber(card_number),
         neoResponse.ResponseCode || null,
+        cardholder_name ? String(cardholder_name).trim().slice(0, 80) : null,
+        getCardBrandLabel(card_number),
         neoResponse
       ]
     );
 
     return res.json({
       ok: true,
-      status: approved ? "approved" : "rejected",
-      payment: paymentResult.rows[0],
+      status: paymentStatus,
+      message:
+        paymentStatus === "timeout"
+          ? "La transaccion excedio el tiempo de espera."
+          : paymentStatus === "approved"
+            ? "Pago aprobado correctamente"
+            : "Pago rechazado",
+      payment: result.rows[0],
       neo_response: neoResponse
     });
-
   } catch (error) {
-    console.error("createPayment error:", error);
-    return res.status(500).json({ ok: false, message: "Error procesando pago" });
+    console.error("createPayment:", error.message);
+    return res.status(500).json({
+      ok: false,
+      message: error.message || "Error procesando pago"
+    });
   }
 };
 
-// Anular pago
 exports.cancelPayment = async (req, res) => {
   try {
-    const paymentId = req.params.id;
+    const payment = (
+      await pool.query(`SELECT * FROM payments WHERE id = $1`, [req.params.id])
+    ).rows[0];
 
-    const { rows, rowCount } = await pool.query(
-      `SELECT * FROM payments WHERE id = $1`,
-      [paymentId]
-    );
-
-    if (!rowCount) {
-      return res.status(404).json({ ok: false, message: "Pago no encontrado" });
+    if (!payment) {
+      return res.status(404).json({
+        ok: false,
+        message: "Pago no encontrado"
+      });
     }
-
-    const payment = rows[0];
 
     if (payment.status === "cancelled") {
-      return res.status(400).json({ ok: false, message: "El pago ya fue anulado" });
+      return res.status(400).json({
+        ok: false,
+        message: "El pago ya fue anulado"
+      });
     }
 
-    const payload = {
-      MessageTypeId: "0200",
-      ProcessingCode: "020000",
-      SystemsTraceNo: generateSystemsTraceNo(),
-      TimeLocalTrans: getLocalTransactionTime(),
-      DateLocalTrans: getLocalTransactionDate(),
-      PosEntryMode: "012",
-      Nii: "003",
-      PosConditionCode: "00",
-      Merchant: {
-        TerminalId: process.env.NEOPAY_TERMINAL_ID,
-        CardAcqId: process.env.NEOPAY_CARD_ACQ_ID
-      }
-    };
-
-    const useMock = process.env.NEOPAY_USE_MOCK === "true";
-    let neoResponse;
-
-    if (useMock) {
-      neoResponse = {
-        ResponseCode: "00",
-        SystemsTraceNo: payload.SystemsTraceNo
-      };
-    } else {
-      const shopperIP = req.ip || req.headers["x-forwarded-for"] || "127.0.0.1";
-      neoResponse = await neonetService.sendTransaction(payload, shopperIP);
+    if (payment.status !== "approved") {
+      return res.status(400).json({
+        ok: false,
+        message: "Solo se pueden anular pagos aprobados"
+      });
     }
+
+    const payload = await buildBasePayload();
+    payload.MessageTypeId = "0200";
+    payload.ProcessingCode = "020000";
+    payload.SystemsTraceNo = payment.audit_number || payload.SystemsTraceNo;
+
+    const shopperIP = req.ip || req.headers["x-forwarded-for"] || "127.0.0.1";
+    const neoResponse = await neonetService.sendTransaction(payload, shopperIP);
 
     if (!isApproved(neoResponse.ResponseCode)) {
       return res.status(400).json({
         ok: false,
-        message: "Anulación rechazada",
+        message: "Anulacion rechazada",
         neo_response: neoResponse
       });
     }
@@ -210,7 +343,7 @@ exports.cancelPayment = async (req, res) => {
            updated_at = NOW()
        WHERE id = $3
        RETURNING *`,
-      [neoResponse.ResponseCode, neoResponse, paymentId]
+      [neoResponse.ResponseCode, neoResponse, req.params.id]
     );
 
     return res.json({
@@ -219,59 +352,56 @@ exports.cancelPayment = async (req, res) => {
       payment: updated.rows[0],
       neo_response: neoResponse
     });
-
   } catch (error) {
-    console.error("cancelPayment error:", error);
-    return res.status(500).json({ ok: false, message: "Error anulando pago" });
+    console.error("cancelPayment:", error.message);
+    return res.status(500).json({
+      ok: false,
+      message: "Error anulando pago"
+    });
   }
 };
 
-// Reversar pago
 exports.reversePayment = async (req, res) => {
   try {
-    const paymentId = req.params.id;
+    const { card_number, expiration_date, cvv } = req.body || {};
 
-    const { rows, rowCount } = await pool.query(
-      `SELECT * FROM payments WHERE id = $1`,
-      [paymentId]
-    );
-
-    if (!rowCount) {
-      return res.status(404).json({ ok: false, message: "Pago no encontrado" });
+    if (!card_number || !expiration_date || !cvv) {
+      return res.status(400).json({
+        ok: false,
+        message: "Datos de tarjeta requeridos para reversa"
+      });
     }
 
-    const payment = rows[0];
+    const payment = (
+      await pool.query(`SELECT * FROM payments WHERE id = $1`, [req.params.id])
+    ).rows[0];
 
-    if (payment.status === "reversed") {
-      return res.status(400).json({ ok: false, message: "Ya fue revertido" });
+    if (!payment) {
+      return res.status(404).json({
+        ok: false,
+        message: "Pago no encontrado"
+      });
     }
 
-    const payload = {
-      MessageTypeId: "0400",
-      ProcessingCode: "000000",
-      SystemsTraceNo: generateSystemsTraceNo(),
-      TimeLocalTrans: getLocalTransactionTime(),
-      DateLocalTrans: getLocalTransactionDate(),
-      PosEntryMode: "012",
-      Nii: "003",
-      Merchant: {
-        TerminalId: process.env.NEOPAY_TERMINAL_ID,
-        CardAcqId: process.env.NEOPAY_CARD_ACQ_ID
-      },
-      Amount: {
-        AmountTrans: formatAmount(payment.amount)
-      }
-    };
-
-    const useMock = process.env.NEOPAY_USE_MOCK === "true";
-    let neoResponse;
-
-    if (useMock) {
-      neoResponse = { ResponseCode: "00" };
-    } else {
-      const shopperIP = req.ip || req.headers["x-forwarded-for"] || "127.0.0.1";
-      neoResponse = await neonetService.sendTransaction(payload, shopperIP);
+    if (payment.status !== "approved" && payment.status !== "timeout") {
+      return res.status(400).json({
+        ok: false,
+        message: "Solo se pueden reversar pagos aprobados o en timeout"
+      });
     }
+
+    const payload = await buildBasePayload();
+    payload.MessageTypeId = "0400";
+    payload.ProcessingCode = "000000";
+    payload.SystemsTraceNo = payment.audit_number || payload.SystemsTraceNo;
+    payload.Card.Type = getCardType(card_number);
+    payload.Card.PrimaryAcctNum = card_number;
+    payload.Card.DateExpiration = normalizeExpirationDate(expiration_date);
+    payload.Card.Cvv2 = cvv;
+    payload.Amount.AmountTrans = formatAmount(payment.amount);
+
+    const shopperIP = req.ip || req.headers["x-forwarded-for"] || "127.0.0.1";
+    const neoResponse = await neonetService.sendTransaction(payload, shopperIP);
 
     if (!isApproved(neoResponse.ResponseCode)) {
       return res.status(400).json({
@@ -289,7 +419,7 @@ exports.reversePayment = async (req, res) => {
            updated_at = NOW()
        WHERE id = $3
        RETURNING *`,
-      [neoResponse.ResponseCode, neoResponse, paymentId]
+      [neoResponse.ResponseCode, neoResponse, req.params.id]
     );
 
     return res.json({
@@ -298,51 +428,38 @@ exports.reversePayment = async (req, res) => {
       payment: updated.rows[0],
       neo_response: neoResponse
     });
-
   } catch (error) {
-    console.error("reversePayment error:", error);
-    return res.status(500).json({ ok: false, message: "Error ejecutando reversa" });
+    console.error("reversePayment:", error.message);
+    return res.status(500).json({
+      ok: false,
+      message: error.message || "Error ejecutando reversa",
+      detail: error.data || null
+    });
   }
 };
 
-// Obtener voucher
 exports.getVoucher = async (req, res) => {
   try {
-    const paymentId = req.params.id;
+    const payment = (
+      await pool.query(`SELECT * FROM payments WHERE id = $1`, [req.params.id])
+    ).rows[0];
 
-    const { rows, rowCount } = await pool.query(
-      `SELECT * FROM payments WHERE id = $1`,
-      [paymentId]
-    );
-
-    if (!rowCount) {
-      return res.status(404).json({ ok: false, message: "Pago no encontrado" });
+    if (!payment) {
+      return res.status(404).json({
+        ok: false,
+        message: "Pago no encontrado"
+      });
     }
-
-    const p = rows[0];
 
     return res.json({
       ok: true,
-      voucher: {
-        payment_method: "NeoNet",
-        transaction_date: p.created_at,
-        amount: p.status === "cancelled" ? `-${p.amount}` : p.amount,
-        masked_card: p.masked_card || "XXXX-XXXX-XXXX-XXXX",
-        reference_number: p.reference_number,
-        authorization_code: p.authorization_code,
-        affiliation: process.env.NEOPAY_CARD_ACQ_ID,
-        audit_number: p.audit_number,
-        status: p.status
-      }
+      voucher: buildVoucher(payment)
     });
-
   } catch (error) {
-  console.error("createPayment error:", error);
-
-  return res.status(500).json({
-    ok: false,
-    message: error.message || "Error procesando pago",
-    detail: error.data || null
-  });
- }
-}
+    console.error("getVoucher:", error.message);
+    return res.status(500).json({
+      ok: false,
+      message: "Error obteniendo voucher"
+    });
+  }
+};
